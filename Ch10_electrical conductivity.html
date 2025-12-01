@@ -1,0 +1,546 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Advanced Conductivity & Electrolysis Simulator</title>
+    <!-- React and ReactDOM -->
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+    <!-- Babel for JSX -->
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <style>
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background-color: #f0f9ff;
+        }
+        .canvas-container {
+            position: relative;
+            overflow: hidden;
+            background: #1e293b; /* Slate-800 for contrast */
+            border-radius: 1rem;
+        }
+        @keyframes flow {
+            0% { stroke-dashoffset: 20; }
+            100% { stroke-dashoffset: 0; }
+        }
+        .electron-flow {
+            animation: flow 0.5s linear infinite;
+        }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+
+    <script type="text/babel">
+        const { useState, useEffect, useRef, useMemo } = React;
+
+        // --- Constants & Data ---
+        const MATERIALS = {
+            METAL: {
+                id: 'metal',
+                name: 'Copper Metal (Solid/Molten)',
+                label: 'Copper (Cu)',
+                particles: {
+                    cationColor: '#f87171', // Red-400
+                    electronColor: '#facc15', // Yellow-400
+                }
+            },
+            IONIC: {
+                id: 'ionic',
+                name: 'Sodium Chloride (NaCl)',
+                label: 'Sodium Chloride (NaCl)',
+                particles: {
+                    cationColor: '#a855f7', // Purple (Na+)
+                    anionColor: '#22c55e',  // Green (Cl-)
+                    hIonColor: '#e2e8f0',   // White/Grey (H+)
+                    ohIonColor: '#f472b6',  // Pink (OH-)
+                    bubbleClColor: '#86efac', // Light Green (Cl2)
+                    bubbleHColor: '#ffffff',  // White (H2)
+                    solidNaColor: '#94a3b8',  // Grey (Na solid)
+                }
+            }
+        };
+
+        const STATES = {
+            SOLID: 'solid',
+            LIQUID: 'liquid',
+            AQUEOUS: 'aqueous'
+        };
+
+        const SIMULATION_SPEED = 2.0;
+
+        // --- Particle Class ---
+        class Particle {
+            constructor(type, x, y, fixed, radius) {
+                this.type = type; 
+                this.x = x;
+                this.y = y;
+                this.vx = (Math.random() - 0.5) * 1.5;
+                this.vy = (Math.random() - 0.5) * 1.5;
+                this.fixed = fixed;
+                this.baseX = x; 
+                this.baseY = y;
+                this.radius = radius;
+                this.phase = Math.random() * Math.PI * 2;
+                this.rotation = Math.random() * Math.PI * 2;
+                this.isProduct = false; 
+                this.dead = false; // Mark for removal
+            }
+
+            update(width, height, isCircuitOn, conductivityType, substanceState) {
+                const margin = 40; // Electrode boundary width
+
+                // 1. PRODUCT BEHAVIOR
+                if (this.isProduct) {
+                    if (this.type.includes('bubble')) {
+                        this.y -= 1.5; // Rise
+                        this.x += (Math.random() - 0.5) * 0.5;
+                        if (this.x < margin) this.x = margin + 2;
+                        if (this.x > width - margin) this.x = width - margin - 2;
+                    }
+                    // Solid Na stays put
+                    return; 
+                }
+
+                // 2. ELECTRON FLOW LOGIC
+                if (this.type === 'electron_flow') {
+                    if (isCircuitOn) {
+                        this.x += 4; // Flow speed
+
+                        if (conductivityType === 'ionic') {
+                            // IONIC RULE: Electrons DO NOT cross the middle.
+                            
+                            // Cathode Electron (Left side): Die when reaching surface
+                            if (this.x > margin && this.x < width/2) {
+                                this.dead = true; // Consumed at cathode surface
+                            }
+                            
+                            // Anode Electron (Right side): Created at surface, leaves right
+                            // (Logic handled by spawn position, no kill needed unless it goes off screen)
+                        }
+                    }
+                    return;
+                }
+
+                // 3. STANDARD PARTICLES
+                if (this.fixed) {
+                    this.phase += 0.2;
+                    this.x = this.baseX + Math.sin(this.phase) * 0.5;
+                    this.y = this.baseY + Math.cos(this.phase) * 0.5;
+                } else {
+                    this.x += this.vx;
+                    this.y += this.vy;
+
+                    if (this.type === 'solvent' || this.type === 'oh_ion') {
+                        this.rotation += 0.05;
+                    }
+
+                    // 4. ELECTRICAL DRIFT
+                    if (isCircuitOn && !this.type.includes('solvent') && !this.type.includes('neutral')) {
+                        const drift = SIMULATION_SPEED * 0.8;
+
+                        // Metal Sea Electrons: Cross everything
+                        if (this.type === 'electron_sea') {
+                            this.x += drift * 1.5;
+                        }
+
+                        // Anions -> Anode (Right)
+                        if (['anion', 'cl_ion', 'oh_ion'].includes(this.type)) {
+                            this.x += drift;
+                            if (this.x > width - margin) {
+                                if (this.type === 'cl_ion') {
+                                    this.type = 'bubble_cl2';
+                                    this.isProduct = true;
+                                    this.radius = 7;
+                                    this.x = width - margin - 5; 
+                                    // TRIGGER: Spawn an electron leaving the anode
+                                    // Handled in main loop or simply implied. 
+                                    // For visual clarity, we rely on the continuous spawner at Anode.
+                                } else {
+                                    // Spectators bounce
+                                    this.x = width - margin - 2;
+                                    this.vx = -Math.abs(this.vx); 
+                                }
+                            }
+                        }
+
+                        // Cations -> Cathode (Left)
+                        if (['cation', 'na_ion', 'h_ion'].includes(this.type)) {
+                             if (conductivityType === 'metal') {
+                                 // No drift for liquid metal ions
+                             } else {
+                                 this.x -= drift;
+                                 if (this.x < margin) {
+                                     if (this.type === 'h_ion') {
+                                         this.type = 'bubble_h2';
+                                         this.isProduct = true;
+                                         this.radius = 6;
+                                         this.x = margin + 5;
+                                     } else if (this.type === 'na_ion') {
+                                         if (substanceState === STATES.LIQUID) {
+                                             this.type = 'solid_na';
+                                             this.isProduct = true;
+                                             this.radius = 8;
+                                             this.x = margin + 2;
+                                         } else {
+                                            // Aqueous Spectator
+                                            this.x = margin + 2;
+                                            this.vx = Math.abs(this.vx);
+                                         }
+                                     }
+                                 }
+                             }
+                        }
+                    }
+
+                    // Wrapping
+                    if (this.type === 'electron_sea') {
+                        if (this.x > width) this.x = 0;
+                    } else if (!this.type.includes('flow')) {
+                        if (this.x < 0) this.x = width; 
+                        if (this.x > width) this.x = 0;
+                        if (this.y < 0) this.y = height;
+                        if (this.y > height) this.y = 0;
+                    }
+                }
+            }
+
+            draw(ctx, colors) {
+                if (this.type === 'bubble_cl2') {
+                    ctx.fillStyle = colors.bubbleClColor;
+                    ctx.strokeStyle = '#fff'; ctx.lineWidth = 1;
+                    ctx.beginPath(); ctx.arc(this.x, this.y, this.radius, 0, Math.PI*2); ctx.fill(); ctx.stroke();
+                    ctx.beginPath(); ctx.arc(this.x+6, this.y+2, this.radius*0.8, 0, Math.PI*2); ctx.fill(); ctx.stroke();
+                    return;
+                }
+                if (this.type === 'bubble_h2') {
+                    ctx.fillStyle = colors.bubbleHColor;
+                    ctx.strokeStyle = '#cbd5e1'; ctx.lineWidth = 1;
+                    ctx.beginPath(); ctx.arc(this.x, this.y, this.radius, 0, Math.PI*2); ctx.fill(); ctx.stroke();
+                    ctx.beginPath(); ctx.arc(this.x+4, this.y-2, this.radius*0.8, 0, Math.PI*2); ctx.fill(); ctx.stroke();
+                    return;
+                }
+                if (this.type === 'solid_na') {
+                    ctx.fillStyle = colors.solidNaColor;
+                    ctx.beginPath(); ctx.arc(this.x, this.y, this.radius, 0, Math.PI*2); ctx.fill();
+                    return;
+                }
+                if (this.type === 'solvent') {
+                    ctx.save();
+                    ctx.translate(this.x, this.y);
+                    ctx.rotate(this.rotation);
+                    ctx.fillStyle = 'rgba(255, 255, 255, 0.15)'; 
+                    ctx.beginPath(); ctx.arc(0, 0, this.radius, 0, Math.PI * 2); ctx.fill();
+                    ctx.beginPath(); ctx.arc(-this.radius*0.7, -this.radius*0.7, this.radius*0.6, 0, Math.PI*2); 
+                    ctx.arc(this.radius*0.7, -this.radius*0.7, this.radius*0.6, 0, Math.PI*2); ctx.fill();
+                    ctx.restore();
+                    return;
+                }
+                if (this.type === 'electron_flow' || this.type === 'electron_sea') {
+                    ctx.fillStyle = colors.electronColor;
+                    ctx.beginPath(); ctx.arc(this.x, this.y, 4, 0, Math.PI*2); ctx.fill();
+                    return;
+                }
+
+                ctx.beginPath();
+                ctx.arc(this.x, this.y, this.radius, 0, Math.PI * 2);
+                let fillColor = '#9ca3af';
+                let label = '';
+                let labelColor = 'white';
+
+                if (this.type === 'cation') { fillColor = colors.cationColor; label='Cu2+'; } 
+                else if (this.type === 'na_ion') { fillColor = colors.cationColor; label='Na+'; }
+                else if (this.type === 'h_ion') { fillColor = colors.hIonColor; label='H+'; labelColor='black'; }
+                else if (this.type === 'anion') { fillColor = colors.anionColor; label='-'; }
+                else if (this.type === 'cl_ion') { fillColor = colors.anionColor; label='Cl-'; }
+                else if (this.type === 'oh_ion') { fillColor = colors.ohIonColor; label='OH-'; }
+
+                ctx.fillStyle = fillColor;
+                ctx.fill();
+                
+                if (label && this.radius > 8) {
+                    ctx.fillStyle = labelColor;
+                    ctx.font = '10px sans-serif';
+                    ctx.textAlign = 'center';
+                    ctx.textBaseline = 'middle';
+                    ctx.fillText(label, this.x, this.y);
+                }
+            }
+        }
+
+        const App = () => {
+            const [material, setMaterial] = useState(MATERIALS.METAL.id);
+            const [substanceState, setSubstanceState] = useState(STATES.SOLID);
+            const [isCircuitOn, setIsCircuitOn] = useState(false);
+            
+            const canvasRef = useRef(null);
+            const particlesRef = useRef([]);
+            const requestRef = useRef();
+            const spawnTimerRef = useRef(0);
+
+            const canConduct = useMemo(() => {
+                if (material === MATERIALS.METAL.id) return true; 
+                return substanceState !== STATES.SOLID;
+            }, [material, substanceState]);
+
+            useEffect(() => {
+                const initParticles = () => {
+                    const width = 600;
+                    const height = 300;
+                    const particles = [];
+                    const rows = 5;
+                    const cols = 10;
+                    const spacingX = width / cols;
+                    const spacingY = height / rows;
+
+                    particlesRef.current = [];
+
+                    if (substanceState === STATES.AQUEOUS) {
+                        for (let i = 0; i < 60; i++) particles.push(new Particle('solvent', Math.random() * width, Math.random() * height, false, 8));
+                    }
+
+                    if (material === MATERIALS.METAL.id) {
+                        for (let i = 0; i < cols; i++) {
+                            for (let j = 0; j < rows; j++) {
+                                const x = i * spacingX + spacingX / 2;
+                                const y = j * spacingY + spacingY / 2;
+                                const isFixed = substanceState === STATES.SOLID;
+                                particles.push(new Particle('cation', x, y, isFixed, 14));
+                                particles.push(new Particle('electron_sea', x+10, y+10, false, 4));
+                            }
+                        }
+                    } else {
+                        if (substanceState === STATES.SOLID) {
+                            for (let i=0; i<cols; i++) for (let j=0; j<rows; j++) {
+                                const type = (i+j)%2===0 ? 'na_ion' : 'cl_ion';
+                                particles.push(new Particle(type, i*spacingX+20, j*spacingY+20, true, 12));
+                            }
+                        } else if (substanceState === STATES.LIQUID) {
+                            for(let i=0; i<30; i++) particles.push(new Particle('na_ion', Math.random()*width, Math.random()*height, false, 12));
+                            for(let i=0; i<30; i++) particles.push(new Particle('cl_ion', Math.random()*width, Math.random()*height, false, 12));
+                        } else if (substanceState === STATES.AQUEOUS) {
+                            for(let i=0; i<15; i++) particles.push(new Particle('na_ion', Math.random()*width, Math.random()*height, false, 12));
+                            for(let i=0; i<20; i++) particles.push(new Particle('cl_ion', Math.random()*width, Math.random()*height, false, 12));
+                            for(let i=0; i<20; i++) particles.push(new Particle('h_ion', Math.random()*width, Math.random()*height, false, 8));
+                            for(let i=0; i<10; i++) particles.push(new Particle('oh_ion', Math.random()*width, Math.random()*height, false, 9));
+                        }
+                    }
+                    particlesRef.current = particles;
+                };
+                initParticles();
+            }, [material, substanceState]);
+
+            useEffect(() => {
+                const canvas = canvasRef.current;
+                const ctx = canvas.getContext('2d');
+                canvas.width = 600;
+                canvas.height = 300;
+                const width = canvas.width;
+                const height = canvas.height;
+
+                const animate = () => {
+                    ctx.clearRect(0, 0, width, height);
+                    const conducting = isCircuitOn && canConduct;
+
+                    if (conducting) {
+                        spawnTimerRef.current++;
+                        
+                        // 1. ELECTRON SPAWNER (CONDITIONAL)
+                        if (spawnTimerRef.current % 5 === 0) {
+                            if (material === MATERIALS.METAL.id) {
+                                // Metal: Flow ALL the way through
+                                const e = new Particle('electron_flow', 0, Math.random() * height, false, 4);
+                                particlesRef.current.push(e);
+                            } else {
+                                // Ionic: 
+                                // A. Cathode Inflow (Stops at surface)
+                                const eIn = new Particle('electron_flow', 0, Math.random() * height, false, 4);
+                                particlesRef.current.push(eIn);
+                                
+                                // B. Anode Outflow (Starts at surface)
+                                const eOut = new Particle('electron_flow', width - 40, Math.random() * height, false, 4);
+                                particlesRef.current.push(eOut);
+                            }
+                        }
+
+                        // 2. Replenish Ions
+                        const ions = particlesRef.current.filter(p => !p.isProduct && !p.type.includes('solvent') && !p.type.includes('flow') && !p.dead);
+                        if (material === 'ionic' && ions.length < 25 && spawnTimerRef.current % 20 === 0) {
+                             if (substanceState === STATES.AQUEOUS) {
+                                 particlesRef.current.push(new Particle('h_ion', width/2, Math.random()*height, false, 8));
+                                 particlesRef.current.push(new Particle('cl_ion', width/2, Math.random()*height, false, 12));
+                             } else if (substanceState === STATES.LIQUID) {
+                                 particlesRef.current.push(new Particle('na_ion', width/2, Math.random()*height, false, 12));
+                                 particlesRef.current.push(new Particle('cl_ion', width/2, Math.random()*height, false, 12));
+                             }
+                        }
+                    }
+
+                    particlesRef.current = particlesRef.current.filter(p => {
+                        if (p.dead) return false;
+                        if (p.type === 'electron_flow' && p.x > width) return false;
+                        if (p.isProduct && p.y < -20) return false;
+                        return true;
+                    });
+
+                    // Background Electrodes
+                    ctx.fillStyle = '#334155'; 
+                    ctx.fillRect(0, 0, 40, height); 
+                    ctx.fillRect(width - 40, 0, 40, height); 
+
+                    const currentMaterial = material === MATERIALS.METAL.id ? MATERIALS.METAL : MATERIALS.IONIC;
+                    particlesRef.current.forEach(p => {
+                        p.update(width, height, conducting, material, substanceState);
+                        p.draw(ctx, currentMaterial.particles);
+                    });
+
+                    // Labels
+                    ctx.fillStyle = 'white';
+                    ctx.font = 'bold 14px sans-serif';
+                    
+                    ctx.textAlign = 'left';
+                    ctx.fillText("CATHODE (-)", 5, 20);
+                    if (conducting) {
+                        ctx.fillStyle = '#facc15';
+                        ctx.fillText("↓ e- Arrive", 5, 40);
+                        ctx.fillStyle = '#fbbf24'; 
+                        if (material === 'ionic') {
+                            if (substanceState === 'liquid') ctx.fillText("Na+ + e- → Na", 5, height - 20);
+                            if (substanceState === 'aqueous') ctx.fillText("2H+ + 2e- → H2", 5, height - 20);
+                        }
+                    }
+
+                    ctx.textAlign = 'right';
+                    ctx.fillStyle = 'white';
+                    ctx.fillText("ANODE (+)", width - 5, 20);
+                    if (conducting) {
+                        ctx.fillStyle = '#facc15';
+                        ctx.fillText("e- Leave ↑", width - 5, 40);
+                        ctx.fillStyle = '#4ade80';
+                        if (material === 'ionic') {
+                            ctx.fillText("2Cl- → Cl2 + 2e-", width - 5, height - 20);
+                        }
+                    }
+
+                    requestRef.current = requestAnimationFrame(animate);
+                };
+                requestRef.current = requestAnimationFrame(animate);
+                return () => cancelAnimationFrame(requestRef.current);
+            }, [material, substanceState, isCircuitOn, canConduct]);
+
+            return (
+                <div className="flex flex-col lg:flex-row min-h-screen max-w-7xl mx-auto p-4 gap-6 text-slate-800">
+                    <div className="w-full lg:w-1/3 space-y-4">
+                        <div className="bg-white p-6 rounded-xl shadow-lg border border-slate-200">
+                            <h2 className="text-xl font-bold mb-4 flex items-center gap-2"><i data-lucide="settings" className="w-5 h-5"></i> Setup</h2>
+                            <div className="space-y-4">
+                                <div>
+                                    <h3 className="text-sm font-semibold text-slate-500 uppercase">Material</h3>
+                                    <div className="grid grid-cols-2 gap-2 mt-1">
+                                        <button onClick={() => setMaterial(MATERIALS.METAL.id)} className={`p-2 rounded border ${material === 'metal' ? 'bg-blue-600 text-white border-blue-600' : 'hover:bg-slate-50'}`}>Metal (Cu)</button>
+                                        <button onClick={() => setMaterial(MATERIALS.IONIC.id)} className={`p-2 rounded border ${material === 'ionic' ? 'bg-blue-600 text-white border-blue-600' : 'hover:bg-slate-50'}`}>Ionic (NaCl)</button>
+                                    </div>
+                                </div>
+                                <div>
+                                    <h3 className="text-sm font-semibold text-slate-500 uppercase">State</h3>
+                                    <div className="grid grid-cols-3 gap-2 mt-1">
+                                        {Object.values(STATES).map(s => (
+                                            <button 
+                                                key={s} 
+                                                onClick={() => setSubstanceState(s)}
+                                                disabled={material === 'metal' && s === 'aqueous'}
+                                                className={`p-2 rounded border text-sm capitalize ${substanceState === s ? 'bg-blue-100 border-blue-500 text-blue-900' : 'hover:bg-slate-50'} ${material==='metal' && s==='aqueous' ? 'opacity-50 cursor-not-allowed' : ''}`}
+                                            >
+                                                {s}
+                                            </button>
+                                        ))}
+                                    </div>
+                                </div>
+                                <div className="pt-4 border-t">
+                                    <button 
+                                        onClick={() => setIsCircuitOn(!isCircuitOn)}
+                                        className={`w-full py-3 rounded-lg font-bold text-white transition-all ${isCircuitOn ? 'bg-green-500 hover:bg-green-600 shadow-[0_0_15px_rgba(34,197,94,0.5)]' : 'bg-slate-400 hover:bg-slate-500'}`}
+                                    >
+                                        {isCircuitOn ? 'POWER ON' : 'POWER OFF'}
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div className="bg-slate-800 text-slate-100 p-6 rounded-xl shadow-lg border border-slate-700">
+                            <h3 className="font-bold text-lg mb-2 text-blue-400">Microscopic Details</h3>
+                            {material === 'metal' ? (
+                                <div className="space-y-2 text-sm">
+                                    <p><strong className="text-yellow-400">Electron Flow:</strong> In metals, delocalized electrons (sea) flow continuously through the lattice.</p>
+                                </div>
+                            ) : (
+                                <div className="space-y-2 text-sm">
+                                    <p className="border-b border-slate-600 pb-1"><strong>Electrolysis:</strong></p>
+                                    <p><span className="text-purple-400">● Cathode:</span> Electrons arrive & stop here. Ions gain them (Reduction).</p>
+                                    <p><span className="text-green-400">● Anode:</span> Electrons leave from here. Ions lose them (Oxidation).</p>
+                                    <p className="text-xs text-slate-400 italic">No free electrons swim through the liquid!</p>
+                                </div>
+                            )}
+                        </div>
+                    </div>
+
+                    <div className="w-full lg:w-2/3 flex flex-col gap-4">
+                        <div className="bg-white rounded-xl shadow p-4 h-64 flex justify-center items-center relative overflow-hidden">
+                             <div className="absolute top-2 left-2 text-xs font-bold text-slate-400 uppercase">Macroscopic View</div>
+                             <svg viewBox="0 0 400 200" className="w-full h-full max-w-lg">
+                                <path d="M 50 100 V 20 H 180" fill="none" stroke="#334155" strokeWidth="3" transform="translate(55,0)" />
+                                <path d="M 220 20 H 350 V 100" fill="none" stroke="#334155" strokeWidth="3" transform="translate(-55,0)" />
+                                <g transform="translate(180, 10)">
+                                    <rect x="0" y="0" width="40" height="20" fill="white" />
+                                    <line x1="5" y1="2" x2="5" y2="18" stroke="black" strokeWidth="4" />
+                                    <line x1="35" y1="0" x2="35" y2="20" stroke="black" strokeWidth="2" />
+                                    <text x="10" y="35" fontSize="10">-</text>
+                                    <text x="30" y="35" fontSize="10">+</text>
+                                </g>
+                                <circle cx="200" cy="20" r="10" fill={isCircuitOn && canConduct ? "#fde047" : "#e2e8f0"} stroke="black" />
+                                {isCircuitOn && canConduct && <circle cx="200" cy="20" r="15" fill="none" stroke="#fde047" strokeWidth="2" strokeDasharray="2 2" className="animate-spin" />}
+                                <path d="M 80 100 L 80 180 Q 80 190 90 190 L 310 190 Q 320 190 320 180 L 320 100" fill="none" stroke="#94a3b8" strokeWidth="2" />
+                                <path d="M 82 188 L 318 188 L 318 120 L 82 120 Z" fill={material === 'metal' ? '#fdba74' : (substanceState==='aqueous' ? '#bfdbfe' : '#e2e8f0')} opacity="0.8" />
+                                <rect x="100" y="80" width="10" height="100" fill="#475569" />
+                                <rect x="290" y="80" width="10" height="100" fill="#475569" />
+                                <text x="100" y="75" fontSize="10" fill="#64748b">Cathode</text>
+                                <text x="280" y="75" fontSize="10" fill="#64748b">Anode</text>
+                             </svg>
+                        </div>
+
+                        <div className="canvas-container relative h-80 w-full shadow-inner border-4 border-slate-300">
+                             <div className="absolute top-2 left-2 bg-black/60 text-white text-xs px-2 py-1 rounded backdrop-blur">Microscopic Zoom x10⁶</div>
+                             <div className="absolute bottom-2 left-0 right-0 flex justify-center gap-3 flex-wrap pointer-events-none">
+                                 {material === 'metal' ? (
+                                     <>
+                                        <span className="flex items-center gap-1 bg-black/50 px-2 rounded text-white text-xs"><span className="w-2 h-2 rounded-full bg-yellow-400"></span> e-</span>
+                                        <span className="flex items-center gap-1 bg-black/50 px-2 rounded text-white text-xs"><span className="w-2 h-2 rounded-full bg-red-400"></span> Cu2+</span>
+                                     </>
+                                 ) : (
+                                     <>
+                                        <span className="flex items-center gap-1 bg-black/50 px-2 rounded text-white text-xs"><span className="w-2 h-2 rounded-full bg-purple-500"></span> Na+</span>
+                                        <span className="flex items-center gap-1 bg-black/50 px-2 rounded text-white text-xs"><span className="w-2 h-2 rounded-full bg-green-500"></span> Cl-</span>
+                                        {substanceState === 'aqueous' && <span className="flex items-center gap-1 bg-black/50 px-2 rounded text-white text-xs"><span className="w-2 h-2 rounded-full bg-white border border-gray-500"></span> H+</span>}
+                                        <span className="flex items-center gap-1 bg-black/50 px-2 rounded text-white text-xs border border-white/20">Products: Gas/Solid</span>
+                                     </>
+                                 )}
+                             </div>
+                             <canvas ref={canvasRef} className="w-full h-full block" />
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+        const root = ReactDOM.createRoot(document.getElementById('root'));
+        root.render(<App />);
+    </script>
+    <script>
+        if (typeof lucide !== 'undefined') lucide.createIcons();
+    </script>
+</body>
+</html>
